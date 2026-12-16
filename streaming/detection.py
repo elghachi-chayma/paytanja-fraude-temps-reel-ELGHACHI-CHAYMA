@@ -87,12 +87,14 @@ def ecrire_rafale(batch_df, batch_id):
                        "ts_transaction", F.current_timestamp().alias("ts_alerte")))
     (formater(alertes).write.format("kafka")
      .options(**KAFKA_SINK).option("topic", "alertes").save())
-
+from service_cassandra import demarrer_service_cassandra
+q3 = demarrer_service_cassandra(transactions, CHECKPOINTS)
 
 q2 = (rafale.writeStream.outputMode("update")
       .foreachBatch(ecrire_rafale)
       .option("checkpointLocation", f"{CHECKPOINTS}/rafale")
       .trigger(processingTime="1 second").start())
+
 
 print("Détection démarrée : montant_anormal + rafale -> topic alertes")
 spark.streams.awaitAnyTermination()
