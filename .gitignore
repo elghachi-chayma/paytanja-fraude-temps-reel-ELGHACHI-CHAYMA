@@ -230,3 +230,5 @@ warehouse/
 
 
 infra/spark/wheels/
+
+infra/airflow/wheels/

@@ -56,8 +56,23 @@ def lire_transactions(offsets, max_par_batch=None):
 transactions = lire_transactions("latest").drop("fraude_injectee")
 
 # Table de reference (jointure flux-table statique), lue UNE fois au demarrage.
-moyennes = (spark.read.option("header", True).csv(REFERENCE)
+def charger_moyennes():
+    """Moyenne par carte : table Gold (Iceberg) si elle existe, sinon CSV d'amorcage.
+    La table est lue UNE fois au demarrage (version figee) : apres le batch quotidien, on relance le job."""
+    try:
+        gold = (spark.table("lake.gold.moyenne_carte")
+                .select("carte_id", F.col("moyenne_carte").cast("double")))
+        if gold.limit(1).count() > 0:
+            print("Reference : table Gold lake.gold.moyenne_carte", flush=True)
+            return gold
+    except Exception as erreur:
+        print("Table Gold indisponible, repli sur le CSV :", type(erreur).__name__, flush=True)
+    print("Reference : CSV d'amorcage", flush=True)
+    return (spark.read.option("header", True).csv(REFERENCE)
             .select("carte_id", F.col("moyenne_carte").cast("double")))
+
+
+moyennes = charger_moyennes()
 
 
 def formater(df):
@@ -148,4 +163,5 @@ q4 = (historique.writeStream.foreachBatch(ecrire_bronze)
 print("Pipeline demarre : regles + Cassandra + Iceberg Bronze")
 from arret_propre import attendre_et_arreter_proprement
 attendre_et_arreter_proprement(spark)
+
 
