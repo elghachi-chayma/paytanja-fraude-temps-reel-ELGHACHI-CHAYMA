@@ -1,21 +1,28 @@
-"""Detection de fraude en streaming : montant anormal + rafale -> topic Kafka 'alertes'."""
+"""Pipeline streaming PayTanja : detection (2 regles) + service Cassandra + historique Iceberg Bronze."""
 import os
 import pyspark
 from pyspark.sql import SparkSession, functions as F, types as T
 
 BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP", "kafka-1:19092,kafka-2:19092,kafka-3:19092")
 CHECKPOINTS = os.getenv("CHECKPOINTS", "/checkpoints")
+WAREHOUSE = os.getenv("WAREHOUSE", "/warehouse")
 REFERENCE = os.getenv("REFERENCE_MOYENNES", "reference/moyennes_cartes.csv")
 SEUIL_MONTANT = 10      # montant > 10 x moyenne de la carte
 SEUIL_RAFALE = 5        # plus de 5 transactions en 1 minute
 KAFKA_SINK = {"kafka.bootstrap.servers": BOOTSTRAP, "kafka.acks": "all",
               "kafka.enable.idempotence": "true"}
 
-connecteur = f"org.apache.spark:spark-sql-kafka-0-10_2.13:{pyspark.__version__}"
-spark = (SparkSession.builder.appName("paytanja-detection").master("local[2]")
-         .config("spark.jars.packages", connecteur)
+kafka_pkg = f"org.apache.spark:spark-sql-kafka-0-10_2.13:{pyspark.__version__}"
+iceberg_pkg = "org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0"
+
+spark = (SparkSession.builder.appName("paytanja-streaming").master("local[2]")
+         .config("spark.jars.packages", f"{kafka_pkg},{iceberg_pkg}")
          .config("spark.driver.memory", "1g")
          .config("spark.sql.shuffle.partitions", "6")
+         .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
+         .config("spark.sql.catalog.lake", "org.apache.iceberg.spark.SparkCatalog")
+         .config("spark.sql.catalog.lake.type", "hadoop")      # TP local uniquement (voir chapitre 4)
+         .config("spark.sql.catalog.lake.warehouse", WAREHOUSE)
          .getOrCreate())
 spark.sparkContext.setLogLevel("WARN")
 
@@ -31,17 +38,22 @@ schema = T.StructType([
     T.StructField("fraude_injectee", T.StringType()),
 ])
 
-brut = (spark.readStream.format("kafka")
-        .option("kafka.bootstrap.servers", BOOTSTRAP)
-        .option("subscribe", "transactions")
-        .option("startingOffsets", "latest")
-        .option("failOnDataLoss", "false")
-        .load())
 
-# fraude_injectee est supprimee ici : elle ne sert qu'a l'evaluation, jamais aux regles.
-transactions = (brut.select(F.from_json(F.col("value").cast("string"), schema).alias("t"))
-                .select("t.*").drop("fraude_injectee")
-                .where(F.col("tx_id").isNotNull()))
+def lire_transactions(offsets, max_par_batch=None):
+    lecteur = (spark.readStream.format("kafka")
+               .option("kafka.bootstrap.servers", BOOTSTRAP)
+               .option("subscribe", "transactions")
+               .option("startingOffsets", offsets)
+               .option("failOnDataLoss", "false"))
+    if max_par_batch:
+        lecteur = lecteur.option("maxOffsetsPerTrigger", max_par_batch)
+    return (lecteur.load()
+            .select(F.from_json(F.col("value").cast("string"), schema).alias("t"))
+            .select("t.*").where(F.col("tx_id").isNotNull()))
+
+
+# Les regles ne voient JAMAIS fraude_injectee : elle est supprimee ici.
+transactions = lire_transactions("latest").drop("fraude_injectee")
 
 # Table de reference (jointure flux-table statique), lue UNE fois au demarrage.
 moyennes = (spark.read.option("header", True).csv(REFERENCE)
@@ -49,14 +61,13 @@ moyennes = (spark.read.option("header", True).csv(REFERENCE)
 
 
 def formater(df):
-    """Colonnes cle/valeur attendues par le puits Kafka."""
     return df.select(
         F.col("carte_id").alias("key"),
         F.to_json(F.struct("tx_id", "carte_id", "regle", "score",
                            "ts_transaction", "ts_alerte")).alias("value"))
 
 
-# ---- Regle 1 : montant anormal (sans etat) --------------------------------
+# ---- Regle 1 : montant anormal ---------------------------------------------
 montant_anormal = (transactions
     .join(F.broadcast(moyennes), "carte_id", "left")
     .where(F.col("montant") > SEUIL_MONTANT * F.col("moyenne_carte"))
@@ -80,21 +91,61 @@ rafale = (transactions
 
 
 def ecrire_rafale(batch_df, batch_id):
-    # Une transaction appartient a 6 fenetres glissantes : on garde une alerte par tx_id.
     alertes = (batch_df.dropDuplicates(["tx_id"])
                .select("tx_id", "carte_id",
                        F.lit("rafale").alias("regle"), F.lit(1.0).alias("score"),
                        "ts_transaction", F.current_timestamp().alias("ts_alerte")))
     (formater(alertes).write.format("kafka")
      .options(**KAFKA_SINK).option("topic", "alertes").save())
-from service_cassandra import demarrer_service_cassandra
-q3 = demarrer_service_cassandra(transactions, CHECKPOINTS)
+
 
 q2 = (rafale.writeStream.outputMode("update")
       .foreachBatch(ecrire_rafale)
       .option("checkpointLocation", f"{CHECKPOINTS}/rafale")
       .trigger(processingTime="1 second").start())
 
+# ---- Service Cassandra : 20 dernieres transactions par carte ---------------
+from service_cassandra import demarrer_service_cassandra
+q3 = demarrer_service_cassandra(transactions, CHECKPOINTS)
 
-print("Détection démarrée : montant_anormal + rafale -> topic alertes")
-spark.streams.awaitAnyTermination()
+# ---- Historique : Iceberg Bronze, MERGE idempotent sur tx_id ---------------
+spark.sql("CREATE NAMESPACE IF NOT EXISTS lake.bronze")
+spark.sql("""
+    CREATE TABLE IF NOT EXISTS lake.bronze.transactions (
+        tx_id STRING, carte_id STRING, ville STRING, lat DOUBLE, lon DOUBLE,
+        commercant_id STRING, montant DOUBLE, ts TIMESTAMP,
+        fraude_injectee STRING, ingere_le TIMESTAMP
+    ) USING iceberg PARTITIONED BY (days(ts))
+""")
+
+
+def ecrire_bronze(batch_df, batch_id):
+    # Doublons DANS le micro-batch : on garde une ligne par tx_id.
+    lot = batch_df.dropDuplicates(["tx_id"]).withColumn("ingere_le", F.current_timestamp())
+    bornes = lot.agg(F.min("ts"), F.max("ts")).first()
+    if bornes[0] is None:
+        return
+    fmt = "%Y-%m-%d %H:%M:%S.%f"
+    lot.createOrReplaceTempView("lot_bronze")
+    # Doublons AVEC la table (rejeu apres redemarrage) : MERGE ne reinsere pas un tx_id deja present.
+    # Les bornes de ts permettent a Iceberg d'elaguer les partitions lues.
+    lot.sparkSession.sql(f"""
+        MERGE INTO lake.bronze.transactions t
+        USING lot_bronze s
+        ON t.tx_id = s.tx_id
+           AND t.ts >= TIMESTAMP '{bornes[0].strftime(fmt)}'
+           AND t.ts <= TIMESTAMP '{bornes[1].strftime(fmt)}'
+        WHEN NOT MATCHED THEN INSERT *
+    """)
+
+
+# Bronze garde fraude_injectee (utile a l'evaluation uniquement) : flux separe, lu depuis earliest.
+historique = lire_transactions("earliest", 5000)
+q4 = (historique.writeStream.foreachBatch(ecrire_bronze)
+      .option("checkpointLocation", f"{CHECKPOINTS}/bronze")
+      .trigger(processingTime="10 seconds").start())
+
+print("Pipeline demarre : regles + Cassandra + Iceberg Bronze")
+from arret_propre import attendre_et_arreter_proprement
+attendre_et_arreter_proprement(spark)
+
