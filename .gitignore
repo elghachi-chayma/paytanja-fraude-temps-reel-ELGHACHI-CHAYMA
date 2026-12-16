@@ -228,3 +228,5 @@ warehouse/
 *.log
 .env
 
+
+infra/spark/wheels/
