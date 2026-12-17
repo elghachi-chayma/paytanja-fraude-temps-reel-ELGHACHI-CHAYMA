@@ -33,7 +33,7 @@ couvertes = alertes_brutes.select(F.date_trunc("minute", "ts_transaction").alias
 ev = (tx.withColumn("minute", F.date_trunc("minute", "ts")).join(couvertes, "minute")
       .drop("minute").cache())
 n_tx = ev.count()
-n_min = couvertes.count()
+n_min = ev.select(F.date_trunc("minute", "ts")).distinct().count()
 bornes = ev.agg(F.min("ts"), F.max("ts")).first()
 
 al = (alertes_brutes
@@ -137,3 +137,4 @@ with open(chemin, "w", newline="", encoding="utf-8") as f:
         ecr.writerow({k: (round(v, 4) if isinstance(v, float) else v) for k, v in l.items()})
 print("\nResultats enregistres dans evaluation/resultats_evaluation.csv")
 spark.stop()
+
