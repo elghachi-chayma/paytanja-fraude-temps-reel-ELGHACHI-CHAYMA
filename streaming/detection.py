@@ -160,8 +160,13 @@ q4 = (historique.writeStream.foreachBatch(ecrire_bronze)
       .option("checkpointLocation", f"{CHECKPOINTS}/bronze")
       .trigger(processingTime="10 seconds").start())
 
+# ---- Regles bonus (activees seulement si BONUS_REGLES=1) -------------------
+if os.getenv("BONUS_REGLES") == "1":
+    from regles_bonus import demarrer_regles_bonus
+    demarrer_regles_bonus(spark, lambda: lire_transactions("latest").drop("fraude_injectee"),
+                          BOOTSTRAP, CHECKPOINTS, KAFKA_SINK)
+    print("Regles bonus actives : commercant_risque, voyage_impossible", flush=True)
+
 print("Pipeline demarre : regles + Cassandra + Iceberg Bronze")
 from arret_propre import attendre_et_arreter_proprement
 attendre_et_arreter_proprement(spark)
-
-
