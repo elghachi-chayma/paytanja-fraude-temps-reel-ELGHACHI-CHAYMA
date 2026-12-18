@@ -59,6 +59,10 @@ transactions = lire_transactions("latest").drop("fraude_injectee")
 def charger_moyennes():
     """Moyenne par carte : table Gold (Iceberg) si elle existe, sinon CSV d'amorcage.
     La table est lue UNE fois au demarrage (version figee) : apres le batch quotidien, on relance le job."""
+    if os.getenv("MOYENNES_SOURCE") == "csv":
+        print("Reference : CSV (MOYENNES_SOURCE=csv)", flush=True)
+        return (spark.read.option("header", True).csv(REFERENCE)
+                .select("carte_id", F.col("moyenne_carte").cast("double")))
     try:
         gold = (spark.table("lake.gold.moyenne_carte")
                 .select("carte_id", F.col("moyenne_carte").cast("double")))

@@ -1,9 +1,10 @@
 """Producteur PayTanja : simule l'application de paiement et injecte des fraudes connues.
 
-Usage : python producteur\\producteur.py [--bonus] [--taux-fraude 0.01]
+Usage : python producteur\\producteur.py [--bonus] [--pseudo] [--taux-fraude 0.01]
 Le champ fraude_injectee sert UNIQUEMENT a l'evaluation, jamais aux regles.
+--pseudo : carte_id est remplace a la source par un pseudonyme HMAC-SHA256 (cle dans PAYTANJA_SECRET).
 """
-import argparse, heapq, itertools, json, math, random, time, uuid
+import argparse, hashlib, heapq, hmac, itertools, json, math, os, random, sys, time, uuid
 from collections import Counter
 from datetime import datetime, timezone
 from confluent_kafka import Producer
@@ -26,6 +27,15 @@ COMMERCANTS_NORMAUX = COMMERCANTS[:-4]
 _rng = random.Random(42)
 CARTES = {f"C{i:04d}": {"ville": _rng.choice(list(VILLES)),
                         "moyenne": round(_rng.uniform(80, 600), 2)} for i in range(1, 501)}
+
+# Pseudonymisation (bonus) : active par --pseudo. La cle n'est jamais dans le depot.
+PSEUDO = False
+SECRET = os.getenv("PAYTANJA_SECRET", "")
+
+
+def pseudonymiser(carte_id):
+    """Pseudonyme stable : HMAC-SHA256(cle secrete, carte_id), tronque a 16 caracteres hexadecimaux."""
+    return "P" + hmac.new(SECRET.encode(), carte_id.encode(), hashlib.sha256).hexdigest()[:16]
 
 
 def distance_km(a, b):
@@ -53,7 +63,8 @@ def rapport(err, msg):
 
 def construire(carte_id, ville, montant, commercant, fraude=None):
     lat, lon = VILLES[ville]
-    return {"tx_id": str(uuid.uuid4()), "carte_id": carte_id, "ville": ville,
+    cid = pseudonymiser(carte_id) if PSEUDO else carte_id
+    return {"tx_id": str(uuid.uuid4()), "carte_id": cid, "ville": ville,
             "lat": lat, "lon": lon, "commercant_id": commercant,
             "montant": round(montant, 2), "ts": maintenant(), "fraude_injectee": fraude}
 
@@ -75,10 +86,16 @@ def tx_normale(carte_id):
 
 
 def main():
+    global PSEUDO
     parser = argparse.ArgumentParser()
     parser.add_argument("--bonus", action="store_true", help="injecter aussi voyage impossible et commercant a risque")
+    parser.add_argument("--pseudo", action="store_true", help="pseudonymiser carte_id a la source (HMAC-SHA256)")
     parser.add_argument("--taux-fraude", type=float, default=0.01, help="probabilite d'injection par tour")
     args = parser.parse_args()
+    if args.pseudo:
+        if not SECRET:
+            sys.exit("PAYTANJA_SECRET non defini : definir la cle avant de lancer avec --pseudo.")
+        PSEUDO = True
     scenarios = ["montant_anormal", "rafale"] + (["voyage_impossible", "commercant_risque"] if args.bonus else [])
 
     producteur = Producer({
@@ -114,7 +131,7 @@ def main():
             base["commercant"] = random.choice(LISTE_SURVEILLANCE)
             envoyer(producteur, fraude=scenario, **base)
 
-    print(f"Producteur démarré (scénarios : {scenarios}). Ctrl+C pour arrêter.")
+    print(f"Producteur démarré (scénarios : {scenarios}, pseudonymisation : {'OUI' if PSEUDO else 'non'}). Ctrl+C pour arrêter.")
     try:
         while True:
             debut = time.time()
