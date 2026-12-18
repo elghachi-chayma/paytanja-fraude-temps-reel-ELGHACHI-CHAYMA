@@ -88,7 +88,7 @@ def afficher():
     st.dataframe(
         d.sort_values("ts_alerte", ascending=False).head(20)
          [["ts_alerte", "regle", "carte_id", "tx_id", "latence_s"]],
-        use_container_width=True, hide_index=True)
+        width="stretch", hide_index=True)
 
 
 afficher()
