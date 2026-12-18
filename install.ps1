@@ -23,7 +23,7 @@ if (-not (Test-Path ".venv\Scripts\python.exe")) {
 }
 if (-not (Test-Path "requirements.txt")) { "confluent-kafka" | Set-Content -Encoding ascii requirements.txt }
 & .\.venv\Scripts\python.exe -m pip install --quiet -r requirements.txt
-Verifier "installation de confluent-kafka"
+Verifier "installation des dependances Python (requirements.txt)"
 $py = ".\.venv\Scripts\python.exe"
 
 Etape "3/7 Paquets Python des images Docker (telecharges depuis Windows, plus fiable que dans Docker)"
@@ -36,6 +36,10 @@ if (-not (Get-ChildItem infra\spark\wheels -Filter "pyspark-4.1.0*.whl" -ErrorAc
 if (-not (Get-ChildItem infra\spark\wheels -Filter "cassandra_driver*.whl" -ErrorAction SilentlyContinue)) {
     & $py -m pip download cassandra-driver --only-binary=:all: --platform manylinux2014_x86_64 --python-version 3.12 -d infra\spark\wheels
     Verifier "telechargement de cassandra-driver"
+}
+if (-not (Get-ChildItem infra\spark\wheels -Filter "numpy*.whl" -ErrorAction SilentlyContinue)) {
+    & $py -m pip download numpy --only-binary=:all: --platform manylinux2014_x86_64 --python-version 3.12 --implementation cp -d infra\spark\wheels
+    Verifier "telechargement de numpy (MLlib)"
 }
 if (-not $SansAirflow) {
     $contraintes = "https://raw.githubusercontent.com/apache/airflow/constraints-3.3.2/constraints-3.12.txt"
